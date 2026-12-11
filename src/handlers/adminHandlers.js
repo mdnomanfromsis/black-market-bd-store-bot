@@ -16,6 +16,7 @@ const {
   buildMainReplyKeyboard,
   buildRandomDemoPurchaseCard,
   postLiveSaleToGroup,
+  notifyAllAdmins,
 } = require('../utils/deliveryHelper');
 const { executeBroadcast } = require('../services/broadcastService');
 const { safeReplyOrEdit } = require('./userHandlers');
@@ -142,10 +143,7 @@ function registerAdminHandlers({ bot, db, binancePay, config, sessions }) {
         Markup.button.callback('🔌 Test Payment APIs', 'admin:test_binance'),
         Markup.button.callback('🔍 Lookup Order / TxID', 'admin:lookup'),
       ],
-      [
-        Markup.button.callback(`👮 Manage Admins (${config.adminIds.size})`, 'admin:admins_menu'),
-        Markup.button.callback('🔄 Refresh Dashboard', 'admin:home'),
-      ],
+      [Markup.button.callback('🔄 Refresh Dashboard', 'admin:home')],
     ]);
 
     return { html, keyboard };
@@ -163,7 +161,15 @@ function registerAdminHandlers({ bot, db, binancePay, config, sessions }) {
     );
   });
 
-  bot.command('claimadmin', async (ctx) => {
+  function verifyAdminSecretConstantTime(providedSecret) {
+    const expectedSecret = (config.adminClaimSecret || '').trim();
+    if (!expectedSecret || !providedSecret) return false;
+    const bufA = Buffer.from(String(providedSecret).trim());
+    const bufB = Buffer.from(expectedSecret);
+    return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+  }
+
+  bot.command(['claimadmin', 'setadmin'], async (ctx) => {
     try {
       await ctx.deleteMessage();
     } catch (_) {}
@@ -173,22 +179,44 @@ function registerAdminHandlers({ bot, db, binancePay, config, sessions }) {
       return ctx.reply('⚠️ Admin claim secret is not enabled on this server.');
     }
 
+    const recentFails = db.countRecentVerifyFailures(ctx.from.id, 15 * 60 * 1000);
+    if (recentFails >= 3) {
+      return ctx.reply('🛡️ Too many failed attempts. Please wait 15 minutes.');
+    }
+
     const parts = (ctx.message.text || '').trim().split(/\s+/);
     const provided = (parts[1] || '').trim();
-    const bufA = Buffer.from(provided);
-    const bufB = Buffer.from(expectedSecret);
-    const matches = bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
 
-    if (!matches) {
-      return ctx.reply('🚫 Invalid admin claim code.');
+    if (!verifyAdminSecretConstantTime(provided)) {
+      db.logSecurityEvent({
+        telegramId: ctx.from.id,
+        username: ctx.from.username || null,
+        orderCode: null,
+        eventType: 'INVALID_ADMIN_CLAIM',
+        submittedInput: provided ? '[REDACTED_SECRET_ATTEMPT]' : '(empty)',
+        details: 'Invalid secret key on admin claim command',
+      });
+
+      if (provided) {
+        await notifyAllAdmins(
+          ctx.telegram,
+          config.adminIds,
+          `🚨 <b>SECURITY ALERT — FAILED ADMIN SECRET ATTEMPT</b>\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `👤 <b>User:</b> ${ctx.from.username ? '@' + escapeHtml(ctx.from.username) : escapeHtml(ctx.from.first_name || 'User')}\n` +
+            `🆔 <b>Telegram ID:</b> <code>${ctx.from.id}</code>`
+        );
+      }
+      return ctx.reply('🚫 Invalid admin secret key.');
     }
 
     db.addDynamicAdmin(ctx.from.id);
     config.adminIds.add(Number(ctx.from.id));
+    db.setUserBan(ctx.from.id, false);
     sessions.delete(ctx.from.id);
 
     await ctx.reply(
-      `✅ <b>Admin Access Granted!</b>\nYour Telegram ID (<code>${ctx.from.id}</code>) is now registered as Black Market BD Admin.`,
+      `✅ <b>Admin Access Granted!</b>\nYour Telegram ID (<code>${ctx.from.id}</code>) is now registered as <b>Black Market BD Admin</b>.`,
       {
         parse_mode: 'HTML',
         ...buildMainReplyKeyboard(true),
@@ -197,6 +225,38 @@ function registerAdminHandlers({ bot, db, binancePay, config, sessions }) {
 
     const { html, keyboard } = renderAdminDashboardPayload();
     await ctx.reply(html, { parse_mode: 'HTML', ...keyboard });
+  });
+
+  bot.command('removeadmin', async (ctx) => {
+    try {
+      await ctx.deleteMessage();
+    } catch (_) {}
+
+    const parts = (ctx.message.text || '').trim().split(/\s+/);
+    const providedSecret = (parts[1] || '').trim();
+    const targetId = Number(parts[2]);
+
+    if (!verifyAdminSecretConstantTime(providedSecret)) {
+      return ctx.reply('🚫 Invalid admin secret key.');
+    }
+
+    if (!Number.isInteger(targetId) || targetId <= 0) {
+      return ctx.reply('Usage: <code>/removeadmin &lt;SECRET_KEY&gt; &lt;telegram_id&gt;</code>', {
+        parse_mode: 'HTML',
+      });
+    }
+
+    if (typeof config.isOwnerAdmin === 'function' && config.isOwnerAdmin(targetId)) {
+      return ctx.reply('🚫 Cannot remove primary Owner Admin ID.', { parse_mode: 'HTML' });
+    }
+
+    db.removeDynamicAdmin(targetId);
+    config.adminIds.delete(targetId);
+    sessions.delete(targetId);
+
+    await ctx.reply(`🗑️ Admin access revoked for ID <code>${targetId}</code>.`, {
+      parse_mode: 'HTML',
+    });
   });
 
   bot.command('balance', async (ctx) => {
@@ -400,192 +460,6 @@ function registerAdminHandlers({ bot, db, binancePay, config, sessions }) {
         parse_mode: 'HTML',
       });
     }
-  });
-
-  function isOwnerId(userId) {
-    if (typeof config.isOwnerAdmin === 'function') {
-      return config.isOwnerAdmin(userId);
-    }
-    return false;
-  }
-
-  async function grantAdminIdsAndNotify(ctx, rawIdsInput) {
-    const tokens = String(rawIdsInput || '')
-      .split(/[\s,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    const validIds = [...new Set(tokens.map((s) => Number(s)).filter((n) => Number.isInteger(n) && n > 0))];
-    if (validIds.length === 0) {
-      return { ok: false, error: 'Please provide a valid numeric Telegram User ID (e.g. <code>/setadmin 123456789</code>).' };
-    }
-
-    const newlyAdded = [];
-    const alreadyAdmins = [];
-
-    for (const id of validIds) {
-      const wasAdmin = config.isAdmin(id);
-      db.addDynamicAdmin(id);
-      config.adminIds.add(id);
-      db.setUserBan(id, false);
-
-      if (wasAdmin) {
-        alreadyAdmins.push(id);
-      } else {
-        newlyAdded.push(id);
-        await ctx.telegram
-          .sendMessage(
-            id,
-            `✅ <b>Admin Access Granted!</b>\n\n` +
-              `You have been added as an Admin of <b>Black Market BD</b> by <code>${ctx.from.id}</code>.\n` +
-              `Send <code>/admin</code> or tap <b>🛡️ Admin Panel</b> below to open the Admin Dashboard!`,
-            {
-              parse_mode: 'HTML',
-              ...buildMainReplyKeyboard(true),
-            }
-          )
-          .catch(() => {});
-      }
-    }
-
-    return { ok: true, newlyAdded, alreadyAdmins, allAdmins: [...config.adminIds] };
-  }
-
-  function renderAdminsMenuPayload() {
-    const allIds = [...config.adminIds];
-    const lines = allIds
-      .map((id) => {
-        const u = db.getUser(id);
-        const uTag = u?.username ? ` (@${escapeHtml(u.username)})` : u?.first_name ? ` (${escapeHtml(u.first_name)})` : '';
-        const roleBadge = isOwnerId(id) ? '👑 Owner' : '👮 Added Admin';
-        return `• <code>${id}</code>${uTag} — <b>${roleBadge}</b>`;
-      })
-      .join('\n');
-
-    const removableIds = allIds.filter((id) => !isOwnerId(id));
-    const removeRows = removableIds.map((id) => [
-      Markup.button.callback(`🗑️ Remove Admin ${id}`, `admin:del_admin:${id}`),
-    ]);
-
-    const html =
-      `👮 <b>ADMIN ACCESS MANAGEMENT (${allIds.length})</b>\n` +
-      `━━━━━━━━━━━━━━━━━━━━━━\n` +
-      `${lines || '<i>No admins configured.</i>'}\n` +
-      `━━━━━━━━━━━━━━━━━━━━━━\n` +
-      `<b>Quick Commands:</b>\n` +
-      `• Add Admin: <code>/setadmin &lt;telegram_id&gt;</code> (or <code>/addadmin &lt;id&gt;</code>)\n` +
-      `• Remove Admin: <code>/removeadmin &lt;telegram_id&gt;</code>\n` +
-      `• List Admins: <code>/admins</code>`;
-
-    const keyboard = Markup.inlineKeyboard([
-      [Markup.button.callback('➕ Add New Admin ID', 'admin:set:add_admin')],
-      ...removeRows,
-      [Markup.button.callback('🔙 Admin Dashboard', 'admin:home')],
-    ]);
-
-    return { html, keyboard };
-  }
-
-  bot.command(['setadmin', 'addadmin', 'makeadmin'], async (ctx) => {
-    if (!ensureAdmin(ctx)) return;
-    const rawArgs = (ctx.message.text || '').replace(/^\/(?:setadmin|addadmin|makeadmin)\s*/i, '').trim();
-    const fwdUserId =
-      ctx.message.reply_to_message?.forward_from?.id ||
-      ctx.message.reply_to_message?.from?.id ||
-      null;
-    const input = rawArgs || (fwdUserId && !ctx.message.reply_to_message?.from?.is_bot ? String(fwdUserId) : '');
-
-    if (!input) {
-      return ctx.reply(
-        `👮 <b>Add New Admin</b>\n\n` +
-          `Usage:\n` +
-          `<code>/setadmin 123456789</code>\n` +
-          `or\n` +
-          `<code>/addadmin 123456789</code>`,
-        { parse_mode: 'HTML' }
-      );
-    }
-
-    const res = await grantAdminIdsAndNotify(ctx, input);
-    if (!res.ok) {
-      return ctx.reply(`❌ ${res.error}`, { parse_mode: 'HTML' });
-    }
-
-    const addedLine =
-      res.newlyAdded.length > 0
-        ? `✅ <b>New Admin Added:</b> ${res.newlyAdded.map((i) => `<code>${i}</code>`).join(', ')}\n`
-        : '';
-    const existingLine =
-      res.alreadyAdmins.length > 0
-        ? `ℹ️ <b>Already Admin:</b> ${res.alreadyAdmins.map((i) => `<code>${i}</code>`).join(', ')}\n`
-        : '';
-
-    const view = renderAdminsMenuPayload();
-    await ctx.reply(`${addedLine}${existingLine}\n${view.html}`, {
-      parse_mode: 'HTML',
-      ...view.keyboard,
-    });
-  });
-
-  bot.command(['removeadmin', 'deladmin'], async (ctx) => {
-    if (!ensureAdmin(ctx)) return;
-    const rawArg = (ctx.message.text || '').replace(/^\/(?:removeadmin|deladmin)\s*/i, '').trim();
-    const targetId = Number(rawArg);
-
-    if (!Number.isInteger(targetId) || targetId <= 0) {
-      return ctx.reply('Usage: <code>/removeadmin &lt;telegram_id&gt;</code>', {
-        parse_mode: 'HTML',
-      });
-    }
-
-    if (isOwnerId(targetId)) {
-      return ctx.reply('🚫 Cannot remove primary Owner Admin ID configured in server environment.', {
-        parse_mode: 'HTML',
-      });
-    }
-
-    if (!config.isAdmin(targetId)) {
-      return ctx.reply(`⚠️ User <code>${targetId}</code> is not an Admin.`, { parse_mode: 'HTML' });
-    }
-
-    db.removeDynamicAdmin(targetId);
-    config.adminIds.delete(targetId);
-    sessions.delete(targetId);
-
-    const view = renderAdminsMenuPayload();
-    await ctx.reply(`🗑️ <b>Admin Removed:</b> <code>${targetId}</code>\n\n${view.html}`, {
-      parse_mode: 'HTML',
-      ...view.keyboard,
-    });
-  });
-
-  bot.command(['admins', 'adminlist'], async (ctx) => {
-    if (!ensureAdmin(ctx)) return;
-    const view = renderAdminsMenuPayload();
-    await ctx.reply(view.html, { parse_mode: 'HTML', ...view.keyboard });
-  });
-
-  bot.action('admin:admins_menu', async (ctx) => {
-    if (!ensureAdmin(ctx)) return;
-    await ctx.answerCbQuery();
-    sessions.delete(ctx.from.id);
-    const view = renderAdminsMenuPayload();
-    await safeReplyOrEdit(ctx, view.html, view.keyboard);
-  });
-
-  bot.action(/^admin:del_admin:(\d+)$/, async (ctx) => {
-    if (!ensureAdmin(ctx)) return;
-    const targetId = Number(ctx.match[1]);
-    if (isOwnerId(targetId)) {
-      await ctx.answerCbQuery('Cannot remove primary Owner Admin!', { show_alert: true });
-      return;
-    }
-    db.removeDynamicAdmin(targetId);
-    config.adminIds.delete(targetId);
-    sessions.delete(targetId);
-    await ctx.answerCbQuery(`Removed Admin ${targetId}`);
-    const view = renderAdminsMenuPayload();
-    await safeReplyOrEdit(ctx, view.html, view.keyboard);
   });
 
   // ==========================================
@@ -1135,10 +1009,6 @@ function registerAdminHandlers({ bot, db, binancePay, config, sessions }) {
         '🟠 Enter your <b>11-digit Nagad Number</b> (e.g. <code>01812345678</code>), or type <code>off</code> to disable Nagad:',
       bdt_rate:
         '💱 Enter the <b>Dollar Conversion Rate (BDT per 1 USDT)</b> (e.g. <code>125</code> or <code>126.50</code>):',
-      add_admin:
-        '👮 <b>Add New Admin ID</b>\n\n' +
-        'Send the numeric <b>Telegram User ID</b> you want to make Admin (e.g. <code>123456789</code>):\n' +
-        '<i>(Tip: The user can send <code>/myid</code> to the bot to see their Telegram ID)</i>',
       pay_id: '🟡 Enter your <b>Binance Pay ID / Binance UID</b> (e.g. <code>1278406017</code>):',
       bybit_uid: '🟠 Enter your <b>Bybit UID</b> (e.g. <code>241960310</code>):',
       pay_name: '🏷️ Enter your <b>Merchant Display Name</b>:',
@@ -1156,14 +1026,11 @@ function registerAdminHandlers({ bot, db, binancePay, config, sessions }) {
     if (!prompts[field]) return;
 
     sessions.set(ctx.from.id, { step: 'ADMIN_EDIT_SETTING', field });
-    const backTarget =
-      field === 'add_admin'
-        ? 'admin:admins_menu'
-        : ['bkash_number', 'nagad_number', 'bdt_rate'].includes(field)
-          ? 'admin:mfs_menu'
-          : ['pay_id', 'bybit_uid', 'pay_name', 'binance_keys', 'bybit_keys'].includes(field)
-            ? 'admin:security_menu'
-            : 'admin:pricing_menu';
+    const backTarget = ['bkash_number', 'nagad_number', 'bdt_rate'].includes(field)
+      ? 'admin:mfs_menu'
+      : ['pay_id', 'bybit_uid', 'pay_name', 'binance_keys', 'bybit_keys'].includes(field)
+        ? 'admin:security_menu'
+        : 'admin:pricing_menu';
 
     await safeReplyOrEdit(
       ctx,
@@ -1995,11 +1862,6 @@ function registerAdminHandlers({ bot, db, binancePay, config, sessions }) {
             }
             db.setSetting('bybit_api_key', tokens[0]);
             db.setSetting('bybit_api_secret', tokens[1]);
-          } else if (field === 'add_admin') {
-            const res = await grantAdminIdsAndNotify(ctx, text);
-            if (!res.ok) {
-              throw new Error('Enter a valid numeric Telegram User ID (e.g. 123456789).');
-            }
           }
         } catch (err) {
           await ctx.reply(`❌ ${escapeHtml(err.message)} Please try again:`, { parse_mode: 'HTML' });
@@ -2011,14 +1873,11 @@ function registerAdminHandlers({ bot, db, binancePay, config, sessions }) {
         const isSecField = ['pay_id', 'bybit_uid', 'pay_name', 'binance_keys', 'bybit_keys'].includes(
           field
         );
-        const view =
-          field === 'add_admin'
-            ? renderAdminsMenuPayload()
-            : isMfsField
-              ? renderMfsMenu()
-              : isSecField
-                ? renderSecurityMenu()
-                : renderPricingAdminMenu();
+        const view = isMfsField
+          ? renderMfsMenu()
+          : isSecField
+            ? renderSecurityMenu()
+            : renderPricingAdminMenu();
         await ctx.reply(`✅ Setting updated!\n\n${view.html}`, {
           parse_mode: 'HTML',
           ...view.keyboard,
