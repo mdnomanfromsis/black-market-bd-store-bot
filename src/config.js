@@ -18,12 +18,17 @@ function parseAdminIds(raw) {
   return new Set(ids);
 }
 
-const adminIds = parseAdminIds(process.env.ADMIN_IDS);
+const ownerAdminIds = parseAdminIds(process.env.ADMIN_IDS);
+const adminIds = new Set(ownerAdminIds);
 
 const config = {
   storeName: 'Black Market BD',
   botToken: (process.env.BOT_TOKEN || '').trim(),
+  ownerAdminIds,
   adminIds,
+  isOwnerAdmin(userId) {
+    return ownerAdminIds.has(Number(userId));
+  },
   isAdmin(userId) {
     return adminIds.has(Number(userId));
   },

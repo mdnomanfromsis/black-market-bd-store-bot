@@ -587,10 +587,21 @@ class StoreDatabase {
 
   addDynamicAdmin(telegramId) {
     const id = Number(telegramId);
-    if (!Number.isInteger(id) || id <= 0) return;
+    if (!Number.isInteger(id) || id <= 0) return false;
     const set = new Set(this.getDynamicAdminIds());
+    const already = set.has(id);
     set.add(id);
     this.setSetting('dynamic_admin_ids', [...set].join(','));
+    return !already;
+  }
+
+  removeDynamicAdmin(telegramId) {
+    const id = Number(telegramId);
+    if (!Number.isInteger(id) || id <= 0) return false;
+    const set = new Set(this.getDynamicAdminIds());
+    const existed = set.delete(id);
+    this.setSetting('dynamic_admin_ids', [...set].join(','));
+    return existed;
   }
 
   // ==========================================
