@@ -380,8 +380,8 @@ class StoreDatabase {
         short_name: 'Claude Max (1M)',
         duration_label: '1 Month',
         description:
-          '🟠 CLAUDE MAX — 1 MONTH ($100/MO OFFICIAL PLAN)\n' +
-          '✅ Official Price: $100 / Month — Higher Limits & Priority Access\n' +
+          '🟠 CLAUDE MAX — 1 MONTH\n' +
+          '✅ Higher Limits & Priority Access\n' +
           '✅ Everything in Claude Pro Included\n' +
           '✅ Up to 10× Pro Usage Every Week\n' +
           '✅ Recommended for Claude Code & Long-Running Tasks\n' +
@@ -462,6 +462,14 @@ class StoreDatabase {
         .prepare("UPDATE products SET description = ?, updated_at = ? WHERE id = 'chatgpt_pro_1m'")
         .run(chatgptDesc, now);
       this.setSetting('bmbd_v2_chatgpt_plan_text', 'true');
+    }
+
+    if (this.getSetting('bmbd_v2_claude_plan_text', '') !== 'true') {
+      const claudeDesc = initialProducts.find((p) => p.id === 'claude_max_1m').description;
+      this.db
+        .prepare("UPDATE products SET description = ?, updated_at = ? WHERE id = 'claude_max_1m'")
+        .run(claudeDesc, now);
+      this.setSetting('bmbd_v2_claude_plan_text', 'true');
     }
 
     this._loadProductsCache();
